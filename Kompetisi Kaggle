@@ -1,0 +1,1126 @@
+{
+  "cells": [
+    {
+      "cell_type": "markdown",
+      "metadata": {
+        "id": "view-in-github",
+        "colab_type": "text"
+      },
+      "source": [
+        "<a href=\"https://colab.research.google.com/github/nurtuasikal-cmyk/Analisis-Deret-Waktu/blob/main/Kompetisi%20Kaggle\" target=\"_parent\"><img src=\"https://colab.research.google.com/assets/colab-badge.svg\" alt=\"Open In Colab\"/></a>"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "f0a924a1",
+      "metadata": {
+        "id": "f0a924a1"
+      },
+      "source": [
+        "# Analisis dan Peramalan Konsumsi Listrik Harian (2020–2025)\n",
+        "### Ujian Praktikum Analisis Deret Waktu — Notebook Google Colab\n",
+        "\n",
+        "**Tujuan notebook**\n",
+        "1. Memahami karakteristik data konsumsi listrik harian.\n",
+        "2. Mengidentifikasi tren, pola musiman, distribusi, pencilan, dan missing values.\n",
+        "3. Melakukan pengujian stasioneritas.\n",
+        "4. Menyiapkan fitur tanpa kebocoran informasi masa depan (*temporal data leakage*).\n",
+        "5. Membandingkan model berdasarkan MAE pada validasi kronologis.\n",
+        "6. Menghasilkan file submission sesuai `sample_submission.csv`.\n",
+        "\n",
+        "**Catatan metodologis penting**\n",
+        "- Data training mencakup 1 Januari 2020–31 Desember 2024.\n",
+        "- Data testing mencakup 1 Januari–31 Desember 2025.\n",
+        "- Baris kosong sepenuhnya di bagian akhir `test.csv`, jika ada, akan dibuang.\n",
+        "- Validasi utama menggunakan tahun 2024 sebagai satu blok waktu: training 2020–2023 dan validasi 2024.\n",
+        "- Model utama pada notebook ini tidak memakai lag target aktual dari periode validasi/testing. Ini menghindari penggunaan target masa depan ketika meramalkan horizon 365 hari sekaligus.\n",
+        "- Prediktor cuaca/aktivitas yang tersedia di file test digunakan sebagai informasi input yang memang disediakan kompetisi. Nilai prediktor yang hilang diisi memakai median dari data training, bukan interpolasi dua arah.\n",
+        "\n",
+        "Jalankan sel dari atas ke bawah. Jika menggunakan Colab, unggah ketiga file ketika diminta."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "016887e3",
+      "metadata": {
+        "id": "016887e3"
+      },
+      "source": [
+        "## 1. Persiapan lingkungan dan pemanggilan data"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "b1653ec2",
+      "metadata": {
+        "id": "b1653ec2"
+      },
+      "outputs": [],
+      "source": [
+        "# Jika dijalankan di Google Colab, unggah train.csv, test.csv, sample_submission.csv.\n",
+        "from google.colab import files\n",
+        "uploaded = files.upload()\n",
+        "\n",
+        "# Jika file sudah berada di /content, bagian upload di atas dapat dilewati.\n",
+        "import os, glob, warnings\n",
+        "warnings.filterwarnings(\"ignore\")\n",
+        "\n",
+        "import numpy as np\n",
+        "import pandas as pd\n",
+        "import matplotlib.pyplot as plt\n",
+        "import seaborn as sns\n",
+        "\n",
+        "from IPython.display import display, Markdown\n",
+        "from sklearn.metrics import mean_absolute_error\n",
+        "from sklearn.impute import SimpleImputer\n",
+        "from sklearn.pipeline import Pipeline\n",
+        "from sklearn.preprocessing import StandardScaler\n",
+        "from sklearn.linear_model import Ridge\n",
+        "from sklearn.ensemble import RandomForestRegressor, ExtraTreesRegressor, HistGradientBoostingRegressor\n",
+        "from sklearn.compose import ColumnTransformer\n",
+        "from statsmodels.tsa.stattools import adfuller\n",
+        "\n",
+        "sns.set_theme(style=\"whitegrid\", context=\"notebook\")\n",
+        "plt.rcParams.update({\n",
+        "    \"figure.figsize\": (13, 5),\n",
+        "    \"axes.titlesize\": 15,\n",
+        "    \"axes.titleweight\": \"bold\",\n",
+        "    \"axes.labelsize\": 11,\n",
+        "    \"xtick.labelsize\": 9,\n",
+        "    \"ytick.labelsize\": 9,\n",
+        "    \"legend.frameon\": True,\n",
+        "    \"figure.dpi\": 120\n",
+        "})\n",
+        "\n",
+        "# Nama file harus sama dengan nama file kompetisi.\n",
+        "train_path = \"/content/train.csv\"\n",
+        "test_path = \"/content/test.csv\"\n",
+        "sample_path = \"/content/sample_submission.csv\"\n",
+        "\n",
+        "# Bila file dijalankan di lingkungan lokal, sesuaikan path di atas.\n",
+        "for p in [train_path, test_path, sample_path]:\n",
+        "    if not os.path.exists(p):\n",
+        "        raise FileNotFoundError(f\"File tidak ditemukan: {p}. Pastikan ketiga CSV sudah diunggah.\")\n",
+        "\n",
+        "train_raw = pd.read_csv(train_path)\n",
+        "test_raw = pd.read_csv(test_path)\n",
+        "sample = pd.read_csv(sample_path)\n",
+        "\n",
+        "print(\"Train:\", train_raw.shape)\n",
+        "print(\"Test :\", test_raw.shape)\n",
+        "print(\"Sample submission:\", sample.shape)\n",
+        "display(train_raw.head())"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "96523a77",
+      "metadata": {
+        "id": "96523a77"
+      },
+      "source": [
+        "## 2. Pembersihan awal dan pemeriksaan struktur data"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "e64e8279",
+      "metadata": {
+        "id": "e64e8279"
+      },
+      "outputs": [],
+      "source": [
+        "TARGET = \"total_electricity_kwh\"\n",
+        "DATE_COL = \"date\"\n",
+        "\n",
+        "# Hapus baris test yang seluruh kolomnya kosong, bukan baris tanggal valid.\n",
+        "test = test_raw.dropna(how=\"all\").copy()\n",
+        "train = train_raw.copy()\n",
+        "\n",
+        "# Format tanggal pada file menggunakan hari/bulan/tahun.\n",
+        "train[DATE_COL] = pd.to_datetime(train[DATE_COL], dayfirst=True, errors=\"coerce\")\n",
+        "test[DATE_COL] = pd.to_datetime(test[DATE_COL], dayfirst=True, errors=\"coerce\")\n",
+        "sample[DATE_COL] = pd.to_datetime(sample[DATE_COL], dayfirst=True, errors=\"coerce\")\n",
+        "\n",
+        "train = train.dropna(subset=[DATE_COL]).sort_values(DATE_COL).reset_index(drop=True)\n",
+        "test = test.dropna(subset=[DATE_COL]).sort_values(DATE_COL).reset_index(drop=True)\n",
+        "sample = sample.dropna(subset=[DATE_COL]).sort_values(DATE_COL).reset_index(drop=True)\n",
+        "\n",
+        "print(\"Rentang train:\", train[DATE_COL].min().date(), \"s.d.\", train[DATE_COL].max().date())\n",
+        "print(\"Rentang test :\", test[DATE_COL].min().date(), \"s.d.\", test[DATE_COL].max().date())\n",
+        "print(\"Jumlah train :\", len(train))\n",
+        "print(\"Jumlah test  :\", len(test))\n",
+        "print(\"Jumlah sample:\", len(sample))\n",
+        "\n",
+        "assert TARGET in train.columns, f\"Kolom target {TARGET} tidak ditemukan di train.\"\n",
+        "assert TARGET not in test.columns, \"Target seharusnya tidak tersedia di test.\"\n",
+        "assert len(test) == len(sample), \"Jumlah baris test dan sample_submission tidak sama.\"\n",
+        "assert test[DATE_COL].reset_index(drop=True).equals(sample[DATE_COL].reset_index(drop=True)), \\\n",
+        "       \"Urutan tanggal test berbeda dari sample_submission.\"\n",
+        "\n",
+        "print(\"\\nPemeriksaan tanggal duplikat:\")\n",
+        "print(\"Train:\", train[DATE_COL].duplicated().sum())\n",
+        "print(\"Test :\", test[DATE_COL].duplicated().sum())\n",
+        "\n",
+        "print(\"\\nStruktur data train:\")\n",
+        "train.info()\n",
+        "display(train.describe(include=\"all\").T)"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "ad9ed757",
+      "metadata": {
+        "id": "ad9ed757"
+      },
+      "source": [
+        "**Interpretasi yang perlu diperhatikan**\n",
+        "- Pastikan tanggal awal dan akhir sesuai periode kompetisi.\n",
+        "- `test.csv` tidak memiliki kolom target; ini memang kondisi yang diharapkan.\n",
+        "- Jumlah baris dan urutan tanggal test harus sama dengan template submission.\n",
+        "- Statistik deskriptif target menunjukkan skala konsumsi listrik dan variasinya. Nilai minimum/maksimum perlu ditinjau lebih lanjut melalui grafik distribusi dan deret waktu."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "829e068a",
+      "metadata": {
+        "id": "829e068a"
+      },
+      "source": [
+        "## 3. Pemeriksaan missing values"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "1c9330eb",
+      "metadata": {
+        "id": "1c9330eb"
+      },
+      "outputs": [],
+      "source": [
+        "missing_train = train.isna().sum().to_frame(\"jumlah_missing\")\n",
+        "missing_train[\"persentase_%\"] = 100 * missing_train[\"jumlah_missing\"] / len(train)\n",
+        "missing_test = test.isna().sum().to_frame(\"jumlah_missing\")\n",
+        "missing_test[\"persentase_%\"] = 100 * missing_test[\"jumlah_missing\"] / len(test)\n",
+        "\n",
+        "fig, axes = plt.subplots(1, 2, figsize=(15, 5))\n",
+        "sns.barplot(data=missing_train.reset_index(), x=\"index\", y=\"persentase_%\", ax=axes[0], color=\"#4472C4\")\n",
+        "axes[0].set_title(\"Missing Values — Training\")\n",
+        "axes[0].set_xlabel(\"\")\n",
+        "axes[0].set_ylabel(\"Persentase missing (%)\")\n",
+        "axes[0].tick_params(axis=\"x\", rotation=45)\n",
+        "\n",
+        "sns.barplot(data=missing_test.reset_index(), x=\"index\", y=\"persentase_%\", ax=axes[1], color=\"#ED7D31\")\n",
+        "axes[1].set_title(\"Missing Values — Testing\")\n",
+        "axes[1].set_xlabel(\"\")\n",
+        "axes[1].set_ylabel(\"Persentase missing (%)\")\n",
+        "axes[1].tick_params(axis=\"x\", rotation=45)\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "display(missing_train.round(2))\n",
+        "display(missing_test.round(2))\n",
+        "\n",
+        "print(\"Jumlah missing target training:\", train[TARGET].isna().sum())"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "ed34930f",
+      "metadata": {
+        "id": "ed34930f"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "Grafik menunjukkan variabel yang memiliki nilai kosong dan besarnya persentase missing. Missing pada variabel prediktor akan ditangani menggunakan median yang dihitung hanya dari data training pada setiap proses validasi. Target training harus diperiksa terpisah; jika target hilang, baris tersebut tidak dapat digunakan untuk menghitung error model. Jangan mengisi target dengan median hanya agar jumlah baris tetap sama."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "f50cd2b8",
+      "metadata": {
+        "id": "f50cd2b8"
+      },
+      "source": [
+        "## 4. Visualisasi deret waktu target"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "38149d2c",
+      "metadata": {
+        "id": "38149d2c"
+      },
+      "outputs": [],
+      "source": [
+        "fig, ax = plt.subplots(figsize=(16, 5))\n",
+        "ax.plot(train[DATE_COL], train[TARGET], color=\"#4472C4\", linewidth=0.8, alpha=0.65, label=\"Konsumsi harian\")\n",
+        "ax.set_title(\"Deret Waktu Konsumsi Listrik Harian (2020–2024)\")\n",
+        "ax.set_xlabel(\"Tanggal\")\n",
+        "ax.set_ylabel(\"Total listrik (kWh)\")\n",
+        "ax.legend()\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "# Ringkasan per tahun\n",
+        "annual = train.set_index(DATE_COL)[TARGET].resample(\"Y\").agg([\"mean\", \"median\", \"min\", \"max\"])\n",
+        "annual.index = annual.index.year\n",
+        "display(annual.round(2))\n",
+        "\n",
+        "fig, ax = plt.subplots(figsize=(11, 5))\n",
+        "sns.lineplot(x=annual.index, y=annual[\"mean\"], marker=\"o\", linewidth=2.5, ax=ax, color=\"#70AD47\")\n",
+        "ax.fill_between(annual.index, annual[\"min\"], annual[\"max\"], alpha=0.15, color=\"#70AD47\", label=\"Rentang min–maks\")\n",
+        "ax.set_title(\"Rata-rata Konsumsi Listrik per Tahun\")\n",
+        "ax.set_xlabel(\"Tahun\")\n",
+        "ax.set_ylabel(\"Konsumsi listrik (kWh)\")\n",
+        "ax.legend()\n",
+        "plt.tight_layout()\n",
+        "plt.show()"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "18537e31",
+      "metadata": {
+        "id": "18537e31"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "- Garis harian memperlihatkan dinamika jangka pendek sekaligus perubahan level konsumsi dalam jangka panjang.\n",
+        "- Grafik rata-rata tahunan membantu menilai apakah konsumsi cenderung meningkat, menurun, atau relatif stabil.\n",
+        "- Jangan menyimpulkan tren hanya dari beberapa titik ekstrem; gunakan pola keseluruhan dan ringkasan tahunan.\n",
+        "- Jika rentang min–maks sangat lebar, variasi harian atau pencilan mungkin cukup besar sehingga perlu diperiksa pada tahap berikutnya."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "4d268b06",
+      "metadata": {
+        "id": "4d268b06"
+      },
+      "source": [
+        "## 5. Pola musiman: bulan, hari dalam minggu, dan hari dalam tahun"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "086d786d",
+      "metadata": {
+        "id": "086d786d"
+      },
+      "outputs": [],
+      "source": [
+        "eda = train.copy()\n",
+        "eda[\"year\"] = eda[DATE_COL].dt.year\n",
+        "eda[\"month\"] = eda[DATE_COL].dt.month\n",
+        "eda[\"month_name\"] = eda[DATE_COL].dt.month_name()\n",
+        "eda[\"dayofweek\"] = eda[DATE_COL].dt.dayofweek\n",
+        "eda[\"day_name\"] = eda[DATE_COL].dt.day_name()\n",
+        "eda[\"dayofyear\"] = eda[DATE_COL].dt.dayofyear\n",
+        "\n",
+        "fig, axes = plt.subplots(1, 2, figsize=(16, 5))\n",
+        "monthly = eda.groupby(\"month\") [TARGET].mean()\n",
+        "sns.lineplot(x=monthly.index, y=monthly.values, marker=\"o\", ax=axes[0], color=\"#5B9BD5\", linewidth=2.5)\n",
+        "axes[0].set_title(\"Rata-rata Konsumsi menurut Bulan\")\n",
+        "axes[0].set_xlabel(\"Bulan\")\n",
+        "axes[0].set_ylabel(\"Rata-rata kWh\")\n",
+        "axes[0].set_xticks(range(1, 13))\n",
+        "\n",
+        "weekday_order = [\"Monday\", \"Tuesday\", \"Wednesday\", \"Thursday\", \"Friday\", \"Saturday\", \"Sunday\"]\n",
+        "weekday = eda.groupby(\"day_name\")[TARGET].mean().reindex(weekday_order)\n",
+        "sns.barplot(x=weekday.index, y=weekday.values, ax=axes[1], color=\"#ED7D31\")\n",
+        "axes[1].set_title(\"Rata-rata Konsumsi menurut Hari\")\n",
+        "axes[1].set_xlabel(\"\")\n",
+        "axes[1].set_ylabel(\"Rata-rata kWh\")\n",
+        "axes[1].tick_params(axis=\"x\", rotation=35)\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "pivot_month_year = eda.pivot_table(index=\"year\", columns=\"month\", values=TARGET, aggfunc=\"mean\")\n",
+        "plt.figure(figsize=(14, 5))\n",
+        "sns.heatmap(pivot_month_year, cmap=\"YlGnBu\", annot=True, fmt=\".0f\", linewidths=.4)\n",
+        "plt.title(\"Heatmap Rata-rata Konsumsi: Tahun × Bulan\")\n",
+        "plt.xlabel(\"Bulan\")\n",
+        "plt.ylabel(\"Tahun\")\n",
+        "plt.tight_layout()\n",
+        "plt.show()"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "1ed18717",
+      "metadata": {
+        "id": "1ed18717"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "- Perbedaan rata-rata antarbulan dapat mengindikasikan pola musiman tahunan.\n",
+        "- Perbedaan antarhari dalam minggu dapat menunjukkan pola aktivitas mingguan.\n",
+        "- Heatmap tahun × bulan membantu melihat apakah pola bulanan berulang secara konsisten atau berubah antarperiode.\n",
+        "- Pola yang tampak pada EDA belum otomatis berarti signifikan secara statistik; gunakan sebagai dasar pembentukan fitur kalender dan pemilihan model."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "45854cf5",
+      "metadata": {
+        "id": "45854cf5"
+      },
+      "source": [
+        "## 6. Distribusi target dan pemeriksaan pencilan"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "113cbd1c",
+      "metadata": {
+        "id": "113cbd1c"
+      },
+      "outputs": [],
+      "source": [
+        "fig, axes = plt.subplots(1, 2, figsize=(15, 5))\n",
+        "sns.histplot(train[TARGET].dropna(), kde=True, bins=35, ax=axes[0], color=\"#4472C4\")\n",
+        "axes[0].set_title(\"Distribusi Konsumsi Listrik\")\n",
+        "axes[0].set_xlabel(\"Total listrik (kWh)\")\n",
+        "sns.boxplot(x=train[TARGET], ax=axes[1], color=\"#A5A5A5\")\n",
+        "axes[1].set_title(\"Boxplot Konsumsi Listrik\")\n",
+        "axes[1].set_xlabel(\"Total listrik (kWh)\")\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "q1, q3 = train[TARGET].quantile([0.25, 0.75])\n",
+        "iqr = q3 - q1\n",
+        "lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr\n",
+        "outlier_iqr = train[(train[TARGET] < lower) | (train[TARGET] > upper)]\n",
+        "print(f\"Batas bawah IQR: {lower:,.2f}\")\n",
+        "print(f\"Batas atas IQR : {upper:,.2f}\")\n",
+        "print(f\"Jumlah kandidat pencilan menurut aturan 1.5×IQR: {len(outlier_iqr)}\")\n",
+        "display(outlier_iqr[[DATE_COL, TARGET]].head(15))"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "4ac82943",
+      "metadata": {
+        "id": "4ac82943"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "Aturan 1,5×IQR hanya menandai kandidat pencilan, bukan membuktikan bahwa data salah. Pada konsumsi listrik, nilai tinggi dapat terjadi karena lonjakan aktivitas yang nyata. Jangan menghapus atau melakukan winsorization secara otomatis. Periksa tanggal dan konteksnya; transformasi target hanya dilakukan bila ada alasan analitis dan evaluasi validasi menunjukkan manfaat."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "8caa63e9",
+      "metadata": {
+        "id": "8caa63e9"
+      },
+      "source": [
+        "## 7. Hubungan target dengan variabel prediktor"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "fdb93a1a",
+      "metadata": {
+        "id": "fdb93a1a"
+      },
+      "outputs": [],
+      "source": [
+        "numeric_cols = train.select_dtypes(include=np.number).columns.tolist()\n",
+        "corr = train[numeric_cols].corr()\n",
+        "\n",
+        "plt.figure(figsize=(11, 8))\n",
+        "sns.heatmap(corr, annot=True, fmt=\".2f\", cmap=\"RdBu_r\", center=0, square=True, linewidths=.5)\n",
+        "plt.title(\"Matriks Korelasi Variabel Numerik\")\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "predictor_cols = [c for c in numeric_cols if c != TARGET]\n",
+        "corr_target = train[predictor_cols + [TARGET]].corr()[TARGET].drop(TARGET).sort_values()\n",
+        "plt.figure(figsize=(9, 5))\n",
+        "sns.barplot(x=corr_target.values, y=corr_target.index, palette=\"vlag\")\n",
+        "plt.axvline(0, color=\"black\", linewidth=1)\n",
+        "plt.title(\"Korelasi Linear Setiap Prediktor dengan Konsumsi Listrik\")\n",
+        "plt.xlabel(\"Korelasi Pearson\")\n",
+        "plt.ylabel(\"\")\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "fig, axes = plt.subplots(2, 3, figsize=(16, 9))\n",
+        "for ax, col in zip(axes.flat, predictor_cols):\n",
+        "    sns.scatterplot(data=train, x=col, y=TARGET, alpha=.35, s=18, ax=ax, color=\"#4472C4\")\n",
+        "    ax.set_title(f\"{col} vs target\")\n",
+        "for ax in axes.flat[len(predictor_cols):]:\n",
+        "    ax.remove()\n",
+        "plt.tight_layout()\n",
+        "plt.show()"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "209fdc91",
+      "metadata": {
+        "id": "209fdc91"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "Korelasi Pearson mengukur hubungan linear dua variabel secara berpasangan. Korelasi rendah tidak otomatis berarti prediktor tidak berguna karena hubungan dapat nonlinier atau bergantung pada waktu/musim. Scatterplot digunakan untuk melihat pola, sebaran, dan kemungkinan hubungan nonlinier. Korelasi juga tidak membuktikan sebab-akibat."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "ccd6c0f1",
+      "metadata": {
+        "id": "ccd6c0f1"
+      },
+      "source": [
+        "## 8. Dekomposisi deret waktu"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "ba899e05",
+      "metadata": {
+        "id": "ba899e05"
+      },
+      "outputs": [],
+      "source": [
+        "from statsmodels.tsa.seasonal import seasonal_decompose\n",
+        "\n",
+        "y_daily = train.set_index(DATE_COL)[TARGET].asfreq(\"D\")\n",
+        "# Dekomposisi aditif untuk pola mingguan (periode 7 hari).\n",
+        "decomp = seasonal_decompose(y_daily, model=\"additive\", period=7, extrapolate_trend=\"freq\")\n",
+        "fig = decomp.plot()\n",
+        "fig.set_size_inches(15, 9)\n",
+        "fig.suptitle(\"Dekomposisi Deret Waktu (Periode 7 Hari)\", y=1.02, fontsize=16, fontweight=\"bold\")\n",
+        "plt.tight_layout()\n",
+        "plt.show()"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "2c2c5209",
+      "metadata": {
+        "id": "2c2c5209"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "Dekomposisi memisahkan deret menjadi komponen trend, seasonal, dan residual berdasarkan periode yang dipilih. Pada grafik ini periode 7 berarti pola mingguan. Komponen residual adalah bagian yang belum dijelaskan oleh tren dan musiman mingguan. Dekomposisi bersifat deskriptif dan tidak dengan sendirinya menjadi model prediksi."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "7879354a",
+      "metadata": {
+        "id": "7879354a"
+      },
+      "source": [
+        "## 9. Uji stasioneritas Augmented Dickey-Fuller (ADF)"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "0699ca65",
+      "metadata": {
+        "id": "0699ca65"
+      },
+      "outputs": [],
+      "source": [
+        "adf_series = train[TARGET].dropna()\n",
+        "adf_result = adfuller(adf_series, autolag=\"AIC\")\n",
+        "adf_table = pd.DataFrame({\n",
+        "    \"Statistik ADF\": [adf_result[0]],\n",
+        "    \"p-value\": [adf_result[1]],\n",
+        "    \"Jumlah lag\": [adf_result[2]],\n",
+        "    \"Jumlah observasi\": [adf_result[3]]\n",
+        "})\n",
+        "display(adf_table)\n",
+        "\n",
+        "print(\"Nilai kritis:\")\n",
+        "for key, value in adf_result[4].items():\n",
+        "    print(f\"{key}: {value:.4f}\")\n",
+        "\n",
+        "alpha = 0.05\n",
+        "if adf_result[1] < alpha:\n",
+        "    print(\"\\nKeputusan: Tolak H0. Terdapat bukti bahwa deret tidak memiliki unit root (stasioner menurut uji ADF).\")\n",
+        "else:\n",
+        "    print(\"\\nKeputusan: Gagal menolak H0. Deret belum dapat dinyatakan stasioner menurut uji ADF.\")\n",
+        "print(\"H0 pada ADF: deret memiliki unit root (tidak stasioner).\")"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "ac2f5fc7",
+      "metadata": {
+        "id": "ac2f5fc7"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "Uji ADF memiliki hipotesis nol bahwa deret memiliki unit root. Jika p-value lebih kecil dari 0,05, H0 ditolak. Jika p-value lebih besar atau sama dengan 0,05, bukti belum cukup untuk menolak H0. Kesimpulan ADF perlu dibaca bersama grafik deret waktu karena perubahan level, tren, dan musiman dapat memengaruhi hasil. Untuk model berbasis pohon, stasioneritas bukan persyaratan utama; pengujian ini tetap dilaporkan sebagai bagian analisis deret waktu."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "ff817608",
+      "metadata": {
+        "id": "ff817608"
+      },
+      "source": [
+        "## 10. Feature engineering berbasis kalender"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "05ac47c0",
+      "metadata": {
+        "id": "05ac47c0"
+      },
+      "outputs": [],
+      "source": [
+        "def make_features(df):\n",
+        "    out = df.copy()\n",
+        "    d = out[DATE_COL]\n",
+        "    out[\"year\"] = d.dt.year\n",
+        "    out[\"month\"] = d.dt.month\n",
+        "    out[\"day\"] = d.dt.day\n",
+        "    out[\"dayofweek\"] = d.dt.dayofweek\n",
+        "    out[\"dayofyear\"] = d.dt.dayofyear\n",
+        "    out[\"weekofyear\"] = d.dt.isocalendar().week.astype(int)\n",
+        "    out[\"quarter\"] = d.dt.quarter\n",
+        "    out[\"is_weekend\"] = (d.dt.dayofweek >= 5).astype(int)\n",
+        "    # Fitur siklik menjaga kedekatan Desember-Januari dan Minggu-Senin.\n",
+        "    out[\"month_sin\"] = np.sin(2 * np.pi * out[\"month\"] / 12)\n",
+        "    out[\"month_cos\"] = np.cos(2 * np.pi * out[\"month\"] / 12)\n",
+        "    out[\"dow_sin\"] = np.sin(2 * np.pi * out[\"dayofweek\"] / 7)\n",
+        "    out[\"dow_cos\"] = np.cos(2 * np.pi * out[\"dayofweek\"] / 7)\n",
+        "    out[\"doy_sin\"] = np.sin(2 * np.pi * out[\"dayofyear\"] / 365.25)\n",
+        "    out[\"doy_cos\"] = np.cos(2 * np.pi * out[\"dayofyear\"] / 365.25)\n",
+        "    return out\n",
+        "\n",
+        "train_feat = make_features(train)\n",
+        "test_feat = make_features(test)\n",
+        "\n",
+        "# Pastikan seluruh prediktor test tersedia dan kolom target tidak masuk ke fitur.\n",
+        "feature_cols = [c for c in train_feat.columns if c not in [DATE_COL, TARGET]]\n",
+        "X_all = train_feat[feature_cols].copy()\n",
+        "y_all = train_feat[TARGET].copy()\n",
+        "X_test = test_feat[feature_cols].copy()\n",
+        "\n",
+        "print(\"Jumlah fitur:\", len(feature_cols))\n",
+        "display(pd.DataFrame({\"fitur\": feature_cols}))"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "af7dbf43",
+      "metadata": {
+        "id": "af7dbf43"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "Fitur kalender memungkinkan model mempelajari variasi berdasarkan tahun, bulan, hari dalam minggu, kuartal, dan siklus tahunan. Variabel eksternal dari dataset tetap dipertahankan. Pada notebook ini tidak dibuat fitur lag target aktual untuk model utama karena saat memprediksi 365 hari ke depan, nilai target hari-hari sebelumnya pada periode test tidak diketahui."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "0902cfde",
+      "metadata": {
+        "id": "0902cfde"
+      },
+      "source": [
+        "## 11. Validasi kronologis satu tahun penuh"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "fe23490e",
+      "metadata": {
+        "id": "fe23490e"
+      },
+      "outputs": [],
+      "source": [
+        "# Validasi utama: 2020–2023 sebagai training, 2024 sebagai validation.\n",
+        "validation_start = pd.Timestamp(\"2024-01-01\")\n",
+        "validation_end = pd.Timestamp(\"2024-12-31\")\n",
+        "\n",
+        "tr_mask = train_feat[DATE_COL] < validation_start\n",
+        "va_mask = (train_feat[DATE_COL] >= validation_start) & (train_feat[DATE_COL] <= validation_end)\n",
+        "\n",
+        "X_train, y_train = X_all.loc[tr_mask], y_all.loc[tr_mask]\n",
+        "X_valid, y_valid = X_all.loc[va_mask], y_all.loc[va_mask]\n",
+        "\n",
+        "print(\"Periode training :\", train_feat.loc[tr_mask, DATE_COL].min().date(), \"s.d.\", train_feat.loc[tr_mask, DATE_COL].max().date())\n",
+        "print(\"Periode validation:\", train_feat.loc[va_mask, DATE_COL].min().date(), \"s.d.\", train_feat.loc[va_mask, DATE_COL].max().date())\n",
+        "print(\"Jumlah training  :\", len(X_train))\n",
+        "print(\"Jumlah validation:\", len(X_valid))\n",
+        "\n",
+        "assert train_feat.loc[tr_mask, DATE_COL].max() < train_feat.loc[va_mask, DATE_COL].min()"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "3706b8e7",
+      "metadata": {
+        "id": "3706b8e7"
+      },
+      "source": [
+        "**Mengapa tidak random split?**\n",
+        "Random split mencampur observasi masa lalu dan masa depan sehingga model dapat belajar dari pola yang secara kronologis belum tersedia. Validasi 2024 sebagai satu blok waktu menguji model pada horizon 365 hari setelah periode training 2020–2023. Ini lebih sesuai dengan skenario kompetisi yang meminta prediksi satu tahun penuh."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "f545fd5c",
+      "metadata": {
+        "id": "f545fd5c"
+      },
+      "source": [
+        "## 12. Preprocessing dan perbandingan model"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "b6119528",
+      "metadata": {
+        "id": "b6119528"
+      },
+      "outputs": [],
+      "source": [
+        "# Model menggunakan median imputation yang dipelajari hanya dari data training fold.\n",
+        "# Scaling hanya diperlukan untuk Ridge; Pipeline menjaga urutan fit-transform dengan benar.\n",
+        "models = {\n",
+        "    \"Ridge\": Pipeline([\n",
+        "        (\"imputer\", SimpleImputer(strategy=\"median\")),\n",
+        "        (\"scaler\", StandardScaler()),\n",
+        "        (\"model\", Ridge(alpha=10.0))\n",
+        "    ]),\n",
+        "    \"Random Forest\": Pipeline([\n",
+        "        (\"imputer\", SimpleImputer(strategy=\"median\")),\n",
+        "        (\"model\", RandomForestRegressor(\n",
+        "            n_estimators=500, min_samples_leaf=3, max_features=0.85,\n",
+        "            random_state=42, n_jobs=-1\n",
+        "        ))\n",
+        "    ]),\n",
+        "    \"Extra Trees\": Pipeline([\n",
+        "        (\"imputer\", SimpleImputer(strategy=\"median\")),\n",
+        "        (\"model\", ExtraTreesRegressor(\n",
+        "            n_estimators=500, min_samples_leaf=3, max_features=0.85,\n",
+        "            random_state=42, n_jobs=-1\n",
+        "        ))\n",
+        "    ]),\n",
+        "    \"HistGradientBoosting\": Pipeline([\n",
+        "        (\"imputer\", SimpleImputer(strategy=\"median\")),\n",
+        "        (\"model\", HistGradientBoostingRegressor(\n",
+        "            max_iter=300, learning_rate=0.05, max_leaf_nodes=15,\n",
+        "            l2_regularization=2.0, random_state=42\n",
+        "        ))\n",
+        "    ])\n",
+        "}\n",
+        "\n",
+        "results = []\n",
+        "fitted_models = {}\n",
+        "predictions = {}\n",
+        "\n",
+        "for name, model in models.items():\n",
+        "    model.fit(X_train, y_train)\n",
+        "    pred = model.predict(X_valid)\n",
+        "    mae = mean_absolute_error(y_valid, pred)\n",
+        "    results.append({\"Model\": name, \"MAE_validation\": mae})\n",
+        "    fitted_models[name] = model\n",
+        "    predictions[name] = pred\n",
+        "\n",
+        "results_df = pd.DataFrame(results).sort_values(\"MAE_validation\").reset_index(drop=True)\n",
+        "display(results_df.style.format({\"MAE_validation\": \"{:,.2f}\"}))\n",
+        "\n",
+        "plt.figure(figsize=(10, 5))\n",
+        "sns.barplot(data=results_df, x=\"MAE_validation\", y=\"Model\", palette=\"crest\")\n",
+        "plt.title(\"Perbandingan MAE pada Validation Set Tahun 2024\")\n",
+        "plt.xlabel(\"MAE (kWh) — lebih kecil lebih baik\")\n",
+        "plt.ylabel(\"\")\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "best_name = results_df.iloc[0][\"Model\"]\n",
+        "best_mae = results_df.iloc[0][\"MAE_validation\"]\n",
+        "print(f\"Model terbaik berdasarkan validasi: {best_name}\")\n",
+        "print(f\"MAE validation: {best_mae:,.2f} kWh\")"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "c5bb5837",
+      "metadata": {
+        "id": "c5bb5837"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "MAE adalah rata-rata nilai absolut selisih antara aktual dan prediksi. Satuan MAE mengikuti target, yaitu kWh. Model dengan MAE paling kecil menjadi kandidat terbaik pada validasi 2024. Perbedaan MAE perlu dipertimbangkan bersama kestabilan model dan kewajaran pola prediksi; skor validasi bukan jaminan skor private leaderboard yang sama."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "ad67abd7",
+      "metadata": {
+        "id": "ad67abd7"
+      },
+      "source": [
+        "## 13. Pemeriksaan visual hasil validasi model terbaik"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "d9951428",
+      "metadata": {
+        "id": "d9951428"
+      },
+      "outputs": [],
+      "source": [
+        "best_pred = predictions[best_name]\n",
+        "valid_result = pd.DataFrame({\n",
+        "    DATE_COL: train_feat.loc[va_mask, DATE_COL].values,\n",
+        "    \"aktual\": y_valid.values,\n",
+        "    \"prediksi\": best_pred\n",
+        "})\n",
+        "valid_result[\"error\"] = valid_result[\"aktual\"] - valid_result[\"prediksi\"]\n",
+        "valid_result[\"absolute_error\"] = valid_result[\"error\"].abs()\n",
+        "\n",
+        "fig, axes = plt.subplots(2, 1, figsize=(16, 9), sharex=True)\n",
+        "axes[0].plot(valid_result[DATE_COL], valid_result[\"aktual\"], label=\"Aktual\", color=\"#4472C4\", linewidth=1)\n",
+        "axes[0].plot(valid_result[DATE_COL], valid_result[\"prediksi\"], label=\"Prediksi\", color=\"#ED7D31\", linewidth=1)\n",
+        "axes[0].set_title(f\"Aktual vs Prediksi — {best_name} (Validasi 2024)\")\n",
+        "axes[0].set_ylabel(\"Konsumsi (kWh)\")\n",
+        "axes[0].legend()\n",
+        "\n",
+        "axes[1].plot(valid_result[DATE_COL], valid_result[\"error\"], color=\"#70AD47\", linewidth=.8)\n",
+        "axes[1].axhline(0, color=\"black\", linestyle=\"--\", linewidth=1)\n",
+        "axes[1].set_title(\"Residual (Aktual − Prediksi)\")\n",
+        "axes[1].set_ylabel(\"Error (kWh)\")\n",
+        "axes[1].set_xlabel(\"Tanggal\")\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "print(\"MAE:\", f\"{valid_result['absolute_error'].mean():,.2f}\", \"kWh\")\n",
+        "print(\"Bias rata-rata (aktual - prediksi):\", f\"{valid_result['error'].mean():,.2f}\", \"kWh\")"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "e69de630",
+      "metadata": {
+        "id": "e69de630"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "- Jika garis prediksi mengikuti arah dan level aktual, model cukup baik menangkap pola umum.\n",
+        "- Jika prediksi terlalu halus, model mungkin kesulitan menangkap lonjakan harian.\n",
+        "- Residual positif berarti model cenderung meremehkan konsumsi; residual negatif berarti model cenderung melebihkan konsumsi.\n",
+        "- Pola residual yang sistematis menunjukkan masih ada struktur waktu yang belum ditangkap model."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "0201b784",
+      "metadata": {
+        "id": "0201b784"
+      },
+      "source": [
+        "## 14. Diagnostik kesalahan per bulan"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "5e004c69",
+      "metadata": {
+        "id": "5e004c69"
+      },
+      "outputs": [],
+      "source": [
+        "valid_result[\"month\"] = valid_result[DATE_COL].dt.month\n",
+        "monthly_error = valid_result.groupby(\"month\").agg(\n",
+        "    MAE=(\"absolute_error\", \"mean\"),\n",
+        "    Bias=(\"error\", \"mean\"),\n",
+        "    Mean_Actual=(\"aktual\", \"mean\"),\n",
+        "    Mean_Prediction=(\"prediksi\", \"mean\")\n",
+        ").reset_index()\n",
+        "\n",
+        "display(monthly_error.round(2))\n",
+        "fig, ax = plt.subplots(figsize=(12, 5))\n",
+        "sns.barplot(data=monthly_error, x=\"month\", y=\"MAE\", color=\"#5B9BD5\", ax=ax)\n",
+        "ax.set_title(\"MAE Model Terbaik menurut Bulan Validasi\")\n",
+        "ax.set_xlabel(\"Bulan\")\n",
+        "ax.set_ylabel(\"MAE (kWh)\")\n",
+        "ax.set_xticks(range(12), labels=range(1, 13))\n",
+        "plt.tight_layout()\n",
+        "plt.show()"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "fdc7d4d1",
+      "metadata": {
+        "id": "fdc7d4d1"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "Grafik ini menunjukkan bulan-bulan ketika model paling sulit melakukan prediksi. MAE yang tinggi pada bulan tertentu dapat berkaitan dengan perubahan musiman, cuaca, hari libur, atau perubahan aktivitas yang tidak sepenuhnya tertangkap fitur. Penjelasan sebab harus didukung pemeriksaan variabel dan konteks, bukan disimpulkan dari grafik MAE saja."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "23b8afac",
+      "metadata": {
+        "id": "23b8afac"
+      },
+      "source": [
+        "## 15. Baseline seasonal naive sebagai pembanding"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "7899b4ca",
+      "metadata": {
+        "id": "7899b4ca"
+      },
+      "outputs": [],
+      "source": [
+        "# Baseline: prediksi setiap tanggal 2024 menggunakan konsumsi pada tanggal kalender yang sama di 2023.\n",
+        "# 2024 adalah tahun kabisat; tanggal 29 Februari tidak ada di 2023, sehingga diperlakukan terpisah.\n",
+        "hist = train.set_index(DATE_COL)[TARGET]\n",
+        "baseline_rows = []\n",
+        "for dt in train_feat.loc[va_mask, DATE_COL]:\n",
+        "    prev = dt - pd.DateOffset(years=1)\n",
+        "    if prev in hist.index:\n",
+        "        pred_value = hist.loc[prev]\n",
+        "    elif dt.month == 2 and dt.day == 29:\n",
+        "        # Interpolasi sederhana dari 28 Februari dan 1 Maret 2023 untuk baseline leap day.\n",
+        "        left = pd.Timestamp(dt.year - 1, 2, 28)\n",
+        "        right = pd.Timestamp(dt.year - 1, 3, 1)\n",
+        "        pred_value = hist.loc[[left, right]].mean()\n",
+        "    else:\n",
+        "        pred_value = np.nan\n",
+        "    baseline_rows.append(pred_value)\n",
+        "\n",
+        "baseline_pred = np.array(baseline_rows, dtype=float)\n",
+        "baseline_mae = mean_absolute_error(y_valid, baseline_pred)\n",
+        "comparison = pd.DataFrame([\n",
+        "    {\"Model\": \"Seasonal Naive (tahun sebelumnya)\", \"MAE_validation\": baseline_mae},\n",
+        "    {\"Model\": best_name, \"MAE_validation\": best_mae}\n",
+        "]).sort_values(\"MAE_validation\")\n",
+        "display(comparison.style.format({\"MAE_validation\": \"{:,.2f}\"}))"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "69c02fe9",
+      "metadata": {
+        "id": "69c02fe9"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "Baseline seasonal naive penting untuk mengetahui apakah model machine learning benar-benar memberi peningkatan dibanding pendekatan sederhana. Model kompleks sebaiknya tidak dipilih jika tidak mampu mengungguli baseline secara meyakinkan."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "ae2689f3",
+      "metadata": {
+        "id": "ae2689f3"
+      },
+      "source": [
+        "## 16. Pelatihan ulang model terbaik dan prediksi periode test"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "7e340262",
+      "metadata": {
+        "id": "7e340262"
+      },
+      "outputs": [],
+      "source": [
+        "# Setelah model dipilih melalui validasi, fit ulang pada seluruh data training 2020–2024.\n",
+        "final_model = models[best_name]\n",
+        "final_model.fit(X_all, y_all)\n",
+        "\n",
+        "test_predictions = final_model.predict(X_test)\n",
+        "\n",
+        "# Validasi hasil numerik.\n",
+        "assert len(test_predictions) == len(sample)\n",
+        "assert np.isfinite(test_predictions).all(), \"Prediksi mengandung NaN atau infinity.\"\n",
+        "\n",
+        "submission = sample[[DATE_COL]].copy()\n",
+        "submission[TARGET] = test_predictions\n",
+        "submission[DATE_COL] = submission[DATE_COL].dt.strftime(\"%d/%m/%Y\")\n",
+        "\n",
+        "# Pastikan urutan dan jumlah baris mengikuti sample_submission.\n",
+        "assert len(submission) == len(sample)\n",
+        "assert submission[TARGET].notna().all()\n",
+        "assert np.isfinite(submission[TARGET]).all()\n",
+        "\n",
+        "submission.to_csv(\"submission.csv\", index=False)\n",
+        "display(submission.head())\n",
+        "display(submission.tail())\n",
+        "print(\"File submission.csv berhasil dibuat.\")"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "2f11afcb",
+      "metadata": {
+        "id": "2f11afcb"
+      },
+      "source": [
+        "## 17. Visualisasi hasil prediksi tahun 2025"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "aeaae940",
+      "metadata": {
+        "id": "aeaae940"
+      },
+      "outputs": [],
+      "source": [
+        "pred_plot = pd.DataFrame({\n",
+        "    DATE_COL: test[DATE_COL].values,\n",
+        "    \"prediksi\": test_predictions\n",
+        "})\n",
+        "\n",
+        "fig, ax = plt.subplots(figsize=(16, 5))\n",
+        "ax.plot(pred_plot[DATE_COL], pred_plot[\"prediksi\"], color=\"#ED7D31\", linewidth=1.5, label=\"Prediksi 2025\")\n",
+        "ax.set_title(f\"Prediksi Konsumsi Listrik Harian Tahun 2025 — {best_name}\")\n",
+        "ax.set_xlabel(\"Tanggal\")\n",
+        "ax.set_ylabel(\"Prediksi konsumsi (kWh)\")\n",
+        "ax.legend()\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "pred_plot[\"month\"] = pred_plot[DATE_COL].dt.month\n",
+        "monthly_forecast = pred_plot.groupby(\"month\")[\"prediksi\"].mean()\n",
+        "plt.figure(figsize=(11, 4))\n",
+        "sns.lineplot(x=monthly_forecast.index, y=monthly_forecast.values, marker=\"o\", linewidth=2.5, color=\"#70AD47\")\n",
+        "plt.title(\"Rata-rata Prediksi Konsumsi per Bulan pada 2025\")\n",
+        "plt.xlabel(\"Bulan\")\n",
+        "plt.ylabel(\"Prediksi rata-rata (kWh)\")\n",
+        "plt.xticks(range(1, 13))\n",
+        "plt.tight_layout()\n",
+        "plt.show()\n",
+        "\n",
+        "print(\"Ringkasan prediksi:\")\n",
+        "display(pd.Series(test_predictions).describe().to_frame(\"prediksi_kwh\").round(2))"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "118a795f",
+      "metadata": {
+        "id": "118a795f"
+      },
+      "source": [
+        "**Interpretasi**\n",
+        "Grafik prediksi 2025 memperlihatkan pola yang dihasilkan model pada periode kompetisi. Karena nilai aktual 2025 tidak tersedia, grafik ini tidak dapat digunakan untuk menghitung MAE test. MAE resmi baru diketahui setelah Kaggle mengevaluasi submission. Periksa apakah prediksi tidak konstan, tidak negatif tanpa alasan, dan mengikuti rentang yang masuk akal dibanding data historis."
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "592bd2e3",
+      "metadata": {
+        "id": "592bd2e3"
+      },
+      "source": [
+        "## 18. Pemeriksaan akhir file submission"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "853c82a7",
+      "metadata": {
+        "id": "853c82a7"
+      },
+      "outputs": [],
+      "source": [
+        "check = pd.read_csv(\"submission.csv\")\n",
+        "print(\"Ukuran file:\", check.shape)\n",
+        "print(\"Kolom:\", check.columns.tolist())\n",
+        "print(\"Missing values:\", check.isna().sum().to_dict())\n",
+        "print(\"Ada nilai tak hingga:\", np.isinf(check[TARGET]).any())\n",
+        "print(\"Jumlah tanggal unik:\", pd.to_datetime(check[DATE_COL], dayfirst=True).nunique())\n",
+        "print(\"Tanggal pertama:\", check[DATE_COL].iloc[0])\n",
+        "print(\"Tanggal terakhir:\", check[DATE_COL].iloc[-1])\n",
+        "\n",
+        "assert check.columns.tolist() == [\"date\", TARGET]\n",
+        "assert len(check) == len(sample)\n",
+        "assert check.isna().sum().sum() == 0\n",
+        "assert np.isfinite(check[TARGET]).all()\n",
+        "\n",
+        "from google.colab import files\n",
+        "files.download(\"submission.csv\")"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "id": "bf803cb5",
+      "metadata": {
+        "id": "bf803cb5"
+      },
+      "source": [
+        "## 19. Kesimpulan analisis (isi setelah notebook dijalankan)\n",
+        "\n",
+        "Lengkapi kesimpulan berdasarkan angka dan grafik aktual yang muncul:\n",
+        "1. **Karakteristik deret waktu:** jelaskan tren jangka panjang, volatilitas, dan apakah terdapat pola mingguan/tahunan.\n",
+        "2. **Missing values:** sebutkan variabel yang memiliki missing dan metode penanganannya.\n",
+        "3. **Stasioneritas:** laporkan statistik ADF, p-value, keputusan uji, dan batas interpretasinya.\n",
+        "4. **Validasi:** jelaskan alasan menggunakan 2020–2023 sebagai training dan 2024 sebagai validation.\n",
+        "5. **Pemodelan:** laporkan MAE setiap model dan bandingkan dengan seasonal naive.\n",
+        "6. **Model terpilih:** sebutkan model dengan MAE validation terkecil beserta alasan pemilihannya.\n",
+        "7. **Prediksi:** jelaskan pola prediksi 2025. Jangan menyebut prediksi sebagai nilai aktual.\n",
+        "8. **Kaggle:** setelah submission diproses, tambahkan skor public/private leaderboard sesuai hasil yang benar-benar muncul di akun.\n",
+        "\n",
+        "### Catatan kepatuhan terhadap ketentuan ujian\n",
+        "- Tidak memakai target aktual periode testing.\n",
+        "- Tidak melakukan random train-test split.\n",
+        "- Imputer dipelajari dari training data saja.\n",
+        "- Tidak memanipulasi submission.\n",
+        "- Prediksi disusun mengikuti tanggal dan jumlah baris sample submission.\n",
+        "- Notebook menyimpan proses analisis dan kode yang dapat diperiksa."
+      ]
+    }
+  ],
+  "metadata": {
+    "kernelspec": {
+      "display_name": "Python 3",
+      "language": "python",
+      "name": "python3"
+    },
+    "language_info": {
+      "name": "python",
+      "version": "3"
+    },
+    "colab": {
+      "provenance": [],
+      "include_colab_link": true
+    }
+  },
+  "nbformat": 4,
+  "nbformat_minor": 5
+}
